@@ -1,0 +1,5 @@
+{
+  "name": "stray-tests",
+  "private": true,
+  "devDependencies": { "vitest": "5.1.2" }
+}

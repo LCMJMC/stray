@@ -1,0 +1,23 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+.pytest_cache/
+node_modules/
+build/
+*.egg-info/
+
+# Logins and keys
+.env
+.env.*
+.npmrc
+.pypirc
+*.pem
+*.key
+*.pfx
+.claude/settings.local.json
+
+# Reports from a real PC: they show its folder names. Stray writes them where --json or a redirect says.
+/*.json
+/*.txt
+*.log

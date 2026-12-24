@@ -1,0 +1,23 @@
+[project]
+name = "strays"
+version = "0.1.0"
+description = "Run a command and see which temp files and background processes it left behind, and which source line made them. Windows only."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = []
+classifiers = ["Operating System :: Microsoft :: Windows"]
+
+[project.urls]
+Repository = "https://github.com/LCMJMC/stray"
+
+[project.scripts]
+stray = "stray.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "stray"

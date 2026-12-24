@@ -1,0 +1,1 @@
+{ "name": "sfx-npm", "private": true, "scripts": { "leak": "node leak.cjs", "args": "node argdump.cjs" } }
