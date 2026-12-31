@@ -8,7 +8,7 @@ copies the fixtures to tests/.work/, checks that they really leak what the manif
 says, then runs them under `stray run` and prints one table. Exit 1 if any bar is missed.
 
 Options: --validate-only (no stray), --only TEXT (case ids containing TEXT),
--v (print every failure). STRAY_CMD=path\\to\\stray.exe tests an existing install.
+--phase NAME (only that phase), -v (print every failure). STRAY_CMD=path\\to\\stray.exe tests an existing install.
 """
 import argparse
 import ctypes
@@ -495,7 +495,7 @@ def exit_codes():
         bar(name, r.code == want and r.json.get("exit_code") == child,
             f"{cmd[1:]} strict={strict}: exit {r.code}, json {r.json.get('exit_code')}, want {want}")
     s = TOOLS["stray"]
-    for args, want in ((["run"], 2), (["run", "--"], 2), (["bogus"], 2), (["run", "--nope", "--", "node"], 2),
+    for args, want in ((["run"], 2), (["run", "--"], 2), (["bogus"], 127), (["--nope", "node"], 2), (["clean", "--days", "0"], 2), (["clean", "--", "node"], 2), (["run", "--nope", "--", "node"], 2),
                        (["run", "--", "sfx-no-such-command"], 127)):
         code, _, err = run([s, *args])
         bar("usage error 2, command not found 127", code == want and b"Traceback" not in err,
@@ -813,6 +813,110 @@ def explain():
     print(f"  explain took {took:.1f}s on {len(os.listdir(fake))} entries")
 
 
+def easy():
+    """The short forms, the help, and the text that --copy puts on the clipboard (which is not touched here)."""
+    s, node = TOOLS["stray"], TOOLS["node"]
+    for args in ([], ["--help"], ["help"]):
+        code, out, err = run([s, *args])
+        bar("stray alone explains itself", code == 0 and b"stray npm test" in out and not err, f"{args}: {code} {err!r}")
+    code, out, _ = run([s, "--version"])
+    bar("--version", code == 0 and re.fullmatch(rb"stray \d+\.\d+\.\d+\s*", out), f"{code} {out!r}")
+    leak = [node, "run/exit.cjs", "0", "leak"]
+    for args, want in ((leak, 0), (["--strict", *leak], 97), (["run", "--strict", *leak], 97), (["run", "--strict", "--", *leak], 97)):
+        code, _, err = run([s, *args])
+        bar("run and -- can be left out", code == want and b"1 thing left behind" in err, f"{args}: {code} {err[-300:]!r}")
+    code, out, _ = run([s, TOOLS["py"], "-c", "import sys; print(sys.argv[1:])", "--", "--strict", "--json", "run"])
+    bar("what follows the command belongs to the command", code == 0 and b"['--', '--strict', '--json', 'run']" in out, f"{code} {out!r}")
+    r = Run(leak)
+    path = OUT / "prompt.json"
+    path.write_text(json.dumps(r.json), encoding="utf-8")
+    code, out, err = run([str(venv_python(TOOL)), "-c", "import json, sys; from stray.cli import fix_prompt; "
+                          "sys.stdout.reconfigure(encoding='utf-8'); print(fix_prompt(json.load(open(sys.argv[1], encoding='utf-8'))))", str(path)])
+    g = (r.json.get("groups") or [{}])[0]
+    bar("--copy names the line, the idea and the check", code == 0 and f"run/exit.cjs:{g.get('line')} leaves 1 item".encode() in out
+        and b"idea: " in out and b"stray run --strict -- " in out, f"{code} {out!r} {err[-300:]!r}")
+
+
+def cleaning_temp():
+    """stray clean, only ever on a folder made here."""
+    fake, outside, lad = WORK / "clean" / "Temp", WORK / "clean" / "outside", WORK / "clean" / "local"
+    rmtree(WORK / "clean")
+    for folder in (fake, outside, lad / "stray"):
+        folder.mkdir(parents=True)
+    (outside / "precious.txt").write_text("keep me")
+    env = base_env(TEMP=str(fake), TMP=str(fake), LOCALAPPDATA=str(lad))
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+    k.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    def age(path, days=30, change=True):
+        """Set all four times, inside first. Without change, the change time still tells the truth."""
+        if path.is_dir() and not path.is_junction():
+            for child in path.iterdir():
+                age(child, days)
+        t = int((time.time() - days * 86400 + 11644473600) * 1e7)
+        h = k.CreateFileW(str(path), 0x100, 7, None, 3, 0x02200000, None)
+        info = (ctypes.c_longlong * 5)(t, t, t, t if change else 0, 0)
+        assert k.SetFileInformationByHandle(h, 0, info, ctypes.sizeof(info)), ctypes.get_last_error()
+        k.CloseHandle(h)
+
+    def folder(name, days=30, **kw):
+        (fake / name / "sub").mkdir(parents=True)
+        (fake / name / "sub" / "a.txt").write_text("x" * 100)
+        age(fake / name, days, **kw)
+        return fake / name
+
+    olds = [folder(f"proj-a1B2c{n}") for n in range(3)] + [folder("odd name")]
+    (fake / "old.log").write_text("x")
+    age(fake / "old.log")
+    olds.append(fake / "old.log")
+    olds += [lad / "stray" / "0a1b2c"]
+    olds[-1].mkdir()
+    age(olds[-1])
+    news = [folder("today", 0), folder("moved in today", change=False), folder("six days", 6), lad / "stray" / "not mine"]
+    news[-1].mkdir()
+    age(news[-1])
+    fresh_inside = folder("new file deep inside")
+    (fresh_inside / "sub" / "late.txt").write_text("x")
+    age(fresh_inside / "sub")
+    age(fresh_inside)
+    k_late = fresh_inside / "sub" / "late.txt"
+    os.utime(k_late)   # only this file is new
+    news.append(fresh_inside)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(fake / "link"), str(outside)], capture_output=True, check=True)
+    age(fake / "link")
+    news.append(fake / "link")
+    holder = folder("link inside")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(holder / "j"), str(outside)], capture_output=True, check=True)
+    age(holder)
+    olds.append(holder)
+    busy = folder("busy")
+    s = TOOLS["stray"]
+
+    before = tree_hash(WORK / "clean")
+    code, out, err = run([s, "clean"], env=env)
+    bar("clean: deletes nothing without a yes", code == 0 and tree_hash(WORK / "clean") == before and b"--yes" in out
+        and b"proj-*" in out, f"{code} {out!r} {err[-300:]!r}")
+    code, _, err = run([str(venv_python(TOOL)), "-c", "import sys; sys.stdin = None; sys.argv = ['stray', 'clean']; from stray.cli import main; main()"], env=env)
+    bar("clean: deletes nothing when it cannot ask", code == 0 and tree_hash(WORK / "clean") == before, f"{code} {err[-300:]!r}")
+    for bad in (str(outside), os.path.expanduser("~"), "C:\\"):
+        code, _, err = run([s, "clean"], env=base_env(TEMP=bad, TMP=bad, LOCALAPPDATA=str(lad)))
+        bar("clean: refuses a folder that is not a temp folder", code == 2 and b"does not look like" in err, f"{bad}: {code} {err[-300:]!r}")
+    jpath = OUT / "clean.json"
+    with open(busy / "sub" / "a.txt", "rb"):
+        code, out, err = run([s, "clean", "--yes", "--json", str(jpath)], env=env)
+    bar("clean: deletes what is old", code == 0 and not [p for p in olds if os.path.lexists(p)],
+        f"{code} {[p.name for p in olds if os.path.lexists(p)]} {out!r} {err[-300:]!r}")
+    bar("clean: keeps what is new, moved in, or a link", all(os.path.lexists(p) for p in news), f"{[p.name for p in news if not os.path.lexists(p)]}")
+    bar("clean: keeps a folder whole when a file in it is open", (busy / "sub" / "a.txt").is_file() and b"1 in use" in out, f"{out!r}")
+    bar("clean: never follows a link", (outside / "precious.txt").read_text() == "keep me")
+    bar("clean: leaves nothing of its own", not list(fake.glob(".stray-*")), f"{list(fake.iterdir())}")
+    kept = {i["name"]: i["kept"] for i in json.loads(jpath.read_text(encoding="utf-8"))["old"]}
+    bar("clean: JSON says what happened to each", kept.get("busy") == "in use" and kept.get("old.log", 1) is None, f"{kept}")
+
+
 def real_temp_names():
     return {e for e in os.listdir(REAL_TEMP) if e.lower().startswith("sfx-")}
 
@@ -821,6 +925,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--validate-only", action="store_true")
     ap.add_argument("--only", help="only fixture cases whose id contains this; skips the other phases")
+    ap.add_argument("--phase", help="only the phase with this name")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     sys.stdout.reconfigure(errors="replace", line_buffering=True)
@@ -830,6 +935,8 @@ def main():
     seeded = sum(i["n"] for c in cases for i in c["leftovers"])
     print(f"{len(cases)} leak cases ({seeded} seeded leftovers), {len(clean)} clean controls")
 
+    if a.phase:
+        cases = clean = []
     before = real_temp_names()
     print("validating fixtures without stray ...")
     validate(cases + clean)
@@ -839,7 +946,9 @@ def main():
         print("clean controls ...")
         clean_cases(clean)
         if not a.only:
-            for phase in (survivors, lookalikes, old_bytecode, exit_codes, arguments, stdio_and_behaviour, cleaning, ctrl_c, explain):
+            for phase in (survivors, lookalikes, old_bytecode, exit_codes, arguments, stdio_and_behaviour, cleaning, ctrl_c, explain, easy, cleaning_temp):
+                if a.phase and phase.__name__ != a.phase:
+                    continue
                 print(f"{phase.__name__} ...")
                 try:
                     phase()

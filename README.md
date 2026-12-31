@@ -1,24 +1,10 @@
 # Stray
 
-Tests and scripts often leave junk in your temp folder, and it slowly fills the disk. Stray tells you which line of code did it.
+Tests and scripts leave junk on your PC: temp folders nobody deletes, servers nobody stops. Everything still passes, so you only notice when the disk is full or a port is taken.
 
-Put `stray run --` in front of a command on Windows. When the command ends, Stray lists every temp folder, temp file and background process it left behind, with the source line that made it.
+Stray shows you what a command left behind and the exact line of code that did it. Then it helps you fix it, and clears out the old mess.
 
-```
-> stray run -- npx vitest run
-...
-stray: 2 left behind, from 2 lines
-  src/a.test.ts:16   1 folder   vp-xKGxIV
-      const dir = await mkdtemp(join(tmpdir(), 'vp-'))
-      fix: delete it when the test ends, for example afterEach(() => rmSync(dir, { recursive: true, force: true }))
-  src/util.ts:10   1 folder   vt-mn6R4L
-      return mkdtempSync(join(tmpdir(), o.prefix))
-      called from src/a.test.ts:12
-      fix: delete it when done, for example try { ... } finally { rmSync(path, { recursive: true, force: true }) }
-  known caches, not counted: node-compile-cache
-  traced 4 of 8 processes. Files written outside the temp folder are not seen.
-  kept in C:/Users/you/AppData/Local/stray/cb203a/t (use --clean to delete them)
-```
+![Stray running a test command. All tests pass, but it lists a folder, a file and a program that were left behind, each with its line of code and a fix.](docs/demo.png)
 
 ## Install
 
@@ -28,24 +14,47 @@ Needs Windows, Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/) or pip
 uv tool install git+https://github.com/LCMJMC/stray
 ```
 
-With pipx: `pipx install git+https://github.com/LCMJMC/stray`. To remove it: `uv tool uninstall strays` (the package is called `strays`, the command `stray`).
+With pipx: `pipx install git+https://github.com/LCMJMC/stray`. To update: `uv tool upgrade strays`. To remove it: `uv tool uninstall strays` (the package is called `strays`, the command `stray`).
 
-Then try it on your own tests, for example `stray run -- npm test`.
+## Three things it does
 
-## Use
+**Find it.** Put `stray` in front of any command.
 
 ```
-stray run [--strict] [--json FILE] [--clean] -- COMMAND [ARGS...]
-stray explain [PROJECT_DIR] [--json FILE]
+stray npm test
 ```
 
-`stray run` gives the command its own empty temp folder (through TEMP, TMP and TMPDIR) and looks at what is still in it afterwards. It never kills a process and never edits your code. The report goes to stderr, so the command's stdout can still be piped.
+**Fix it.** Add `--copy`, and the fixes go to your clipboard as a task you can paste to an AI coding assistant. It includes the command that checks the result.
 
-- Nothing is deleted unless you ask. If anything is left, or processes from the run are still going, the folder is kept and the report says where. `--clean` deletes that run's folder after the report, with everything in it, including anything the command moved there. It does not when such processes exist or could not be checked, the command wrote files next to its temp folder, or the command moved or replaced the folder. The report then says why it was kept.
-- The exit code is the command's own. `--strict` changes one case: 97 when the command succeeded but left something behind. 2 is a usage error, or Stray could not make its own folder and did not run the command. 127 means the command was not found or could not be started.
-- `--json FILE` writes the full report for a script or a coding agent.
+```
+stray --copy npm test
+```
 
-`stray explain` looks at what is already in your temp folder and finds lines in a project that likely made it, by matching name prefixes. Another project could use the same prefix, so treat it as a lead. It only reads.
+**Clear it out.** See what is old in your temp folder, and delete it if you say yes.
+
+```
+stray clean
+```
+
+## Details
+
+`stray COMMAND` gives the command its own empty temp folder (through TEMP, TMP and TMPDIR) and looks at what is still in it afterwards. It never stops a program and never edits your code. The report goes to stderr, so the command's stdout can still be piped. Options go before the command:
+
+- `--copy` copies the fixes. The text has file names, lines of your code and the command you ran, so look at it before you paste it somewhere public.
+- `--clean` deletes that run's temp folder after the report, with everything in it, including anything the command moved there. It does not when programs from the run are still going or could not be checked, the command wrote files next to its temp folder, or the command moved or replaced the folder. The report then says why it was kept.
+- `--strict` is for CI. The exit code is always the command's own, except that with `--strict` it is 97 when the command succeeded but left something behind. 2 is a usage error, or Stray could not make its own folder and did not run the command. 127 means the command was not found or could not be started.
+- `--json FILE` writes the full report for a script.
+
+If your command has the same name as one of Stray's own (`run`, `clean`, `explain`, `help`), write `stray run -- COMMAND`.
+
+`stray clean` lists what nobody has made or changed in your temp folder for 7 days, and old folders Stray kept from its earlier runs. It deletes them only after you answer yes, and there is no undo.
+
+- One new file anywhere inside a folder keeps the whole folder. So does a file in it that a program has open.
+- Links are left alone, and never followed.
+- It refuses to run when TEMP does not point to a folder named Temp or Tmp, or one inside it.
+- `--days N` changes the 7 days, `--yes` skips the question, `--json FILE` writes down every name.
+
+`stray explain [PROJECT_DIR]` finds lines in a project that likely made what is already in your temp folder, by matching how the names start. Another project could use the same names, so treat it as a lead. It only reads.
 
 ## How sure is the line?
 
@@ -65,12 +74,12 @@ Also worth knowing:
 - If the command itself starts `node --permission`, that inner Node can fail with `ERR_ACCESS_DENIED`, because it may not read Stray's hook.
 - The hooks run inside your Node and Python programs. A program that inspects itself can notice them, for example through its loaded modules or its own audit hook. When a Node program dies from an uncaught file error, Node's message is the same, but the code excerpt above it is missing and a long stack can be one line shorter.
 - Caches that tools keep in temp start empty inside a run, so the first seconds can be slower.
-- Kept folders stay in `%LOCALAPPDATA%\stray` until you delete them.
+- Kept folders stay in `%LOCALAPPDATA%\stray` until you delete them. `stray clean` offers the old ones.
 - Windows only.
 
 ## Status
 
-Version 0.1, tested on one Windows 11 PC with NTFS. Not tested: symbolic links to folders, mounted volumes and other file systems. Stray is not a sandbox, so only run commands you trust.
+Version 0.2, tested on one Windows 11 PC with NTFS. Not tested: symbolic links to folders, mounted volumes and other file systems. Stray is not a sandbox, so only run commands you trust.
 
 `python tests/acceptance.py` runs the full check. It needs Node, npm and uv as well, and writes only to `tests/.work`.
 

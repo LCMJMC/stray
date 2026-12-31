@@ -1,6 +1,6 @@
 [project]
 name = "strays"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run a command and see which temp files and background processes it left behind, and which source line made them. Windows only."
 readme = "README.md"
 license = "MIT"

@@ -5,13 +5,16 @@ import re
 import secrets
 import signal
 import stat
+import subprocess
 import sys
 import time
 from collections import Counter
+from importlib.metadata import version
 
 if sys.platform != "win32":
     sys.exit("Stray only works on Windows")   # before stray.win, which cannot be imported elsewhere
 
+from stray import cleanup
 from stray import explain as explaining
 from stray import win
 from stray.trace import Trace, is_under
@@ -33,39 +36,81 @@ CACHES = (
 )
 
 
+HELP = """Stray finds what your commands leave behind on this PC, and the line of code that did it.
+
+  stray npm test       Run a command. See which temp files and programs it
+                       left behind, which line made each one, and how to fix it.
+  stray clean          Clear out old temp files. Shows them and asks first.
+  stray explain        Which lines of this project likely made what is already
+                       in your temp folder. Only looks, changes nothing.
+
+Before a command you can put:
+  --copy               copy the fixes, ready to paste to an AI coding assistant
+  --clean              delete what the command left in its temp folder
+  --strict             fail (exit 97) when something was left, for CI
+  --json FILE          write the full report to a file
+
+"stray clean --help" shows the options of clean. If a command has the same name as
+one of Stray's own, write: stray run -- COMMAND"""
+
+
+def split_command(argv):
+    """Stray's own words, and the command: what comes after -- or starts at the first word that is not an option."""
+    at = 1
+    while at < len(argv) and argv[at].startswith("-") and argv[at] != "--":
+        at += 2 if argv[at] == "--json" else 1
+    rest = argv[at:]
+    return argv[:at], rest[1:] if rest[:1] == ["--"] else rest
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace", **({} if stream.isatty() else {"encoding": "utf-8"}))
     argv, command = sys.argv[1:], None
-    if "--" in argv:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return print(HELP)
+    if argv[0] in ("-V", "--version"):
+        return print("stray " + version("strays"))
+    if argv[0] not in ("run", "explain", "clean"):
+        argv.insert(0, "run")
+    if argv[0] == "run":
+        argv, command = split_command(argv)
+    elif "--" in argv:
         at = argv.index("--")
         argv, command = argv[:at], argv[at + 1:]
     parser = argparse.ArgumentParser(
         prog="stray", allow_abbrev=False,
         description="Run a command and see which temp files and background processes it left behind, and which line made them.")
     sub = parser.add_subparsers(dest="action", required=True)
-    run_p = sub.add_parser("run", allow_abbrev=False, usage="stray run [--strict] [--json FILE] [--clean] -- COMMAND [ARGS...]",
+    run_p = sub.add_parser("run", allow_abbrev=False, usage="stray [run] [--copy] [--clean] [--strict] [--json FILE] [--] COMMAND [ARGS...]",
                            help="run a command and report what it leaves behind")
     run_p.add_argument("--strict", action="store_true", help="exit 97 when the command succeeds but leaves something behind")
     run_p.add_argument("--json", metavar="FILE", help="also write the report to FILE as JSON")
     run_p.add_argument("--clean", action="store_true", help="delete this run's temp folder after reporting")
+    run_p.add_argument("--copy", action="store_true", help="copy the fixes to the clipboard, ready to paste to an AI coding assistant")
     explain_p = sub.add_parser("explain", allow_abbrev=False,
                                help="find lines in a project that likely made what is already in your temp folder (read-only)")
     explain_p.add_argument("project", nargs="?", default=".", metavar="PROJECT_DIR")
     explain_p.add_argument("--json", metavar="FILE", help="also write the result to FILE as JSON")
+    clean_p = sub.add_parser("clean", allow_abbrev=False, help="delete what nobody has touched in your temp folder for days (asks first)")
+    clean_p.add_argument("--days", type=int, default=7, metavar="N", help="only what was not touched for N days (default 7)")
+    clean_p.add_argument("--yes", action="store_true", help="delete without asking")
+    clean_p.add_argument("--json", metavar="FILE", help="also write every name to FILE as JSON")
     options = parser.parse_args(argv)
     if options.json:
         options.json = os.path.abspath(options.json)
         if os.path.isdir(options.json) or not os.path.isdir(os.path.dirname(options.json)):
             parser.error(f"cannot write {options.json}")
+    if options.action != "run" and command is not None:
+        parser.error(f"{options.action} does not run a command")
     if options.action == "explain":
-        if command is not None:
-            explain_p.error("explain does not run a command")
         code = run_explain(options, explain_p)
+    elif options.action == "clean":
+        code = run_clean(options, clean_p)
     else:
         if not command:
-            run_p.error("put -- and then the command, for example: stray run -- npm test")
+            run_p.error("add the command to run, for example: stray npm test")
         code = run(options, command)
     sys.stdout.flush()
     # Windows codes are unsigned 32-bit; sys.exit only takes the signed form.
@@ -126,6 +171,9 @@ def run(options, command):
         print_report(report, job.watching, note)
         if options.json:
             write_json(options.json, report)
+        if options.copy and left:
+            say("  copied the fixes. Paste them to your AI coding assistant." if copy(fix_prompt(report))
+                else "  could not copy the fixes to the clipboard")
     except Exception as e:  # the command's own result matters more than the report
         say(f"stray: the report failed ({type(e).__name__}: {clean(str(e))}). Its folder was {slashes(run_dir)}")
     return LEFT if options.strict and code == 0 and left else code
@@ -231,6 +279,50 @@ def fix_for(source, kind):
     if test:
         return f"delete it when the test ends, for example afterEach(() => {call})"
     return f"delete it when done, for example try {{ ... }} finally {{ {call} }}"
+
+
+def stop_for(source):
+    """How to stop a process that was left running, or None when no line of the project started it."""
+    if not source or source["via"]:
+        return None
+    call = "process.terminate()" if source["file"].lower().endswith((".py", ".pyw")) else "child.kill()"
+    return f"stop it when done, for example {call}"
+
+
+def fix_prompt(report):
+    """The report as a task for a coding agent. Command lines of processes stay out: they can hold secrets."""
+    cwd, texts = report["cwd"], {}
+    for item in report["leftovers"]:
+        if item["source"]:
+            texts.setdefault((item["source"]["file"], item["source"]["line"]), item["source"]["text"])
+    again = subprocess.list2cmdline(report["command"])
+    out = [f"In {slashes(cwd)}, this command leaves things behind on the PC each time it runs: {again}", "",
+           "Fix each one where it is made, so it is cleaned up even when a test fails. Do not change what the code does otherwise.", ""]
+    for g in report["groups"]:
+        out.append(f"- {place({**g, 'via': None}, cwd)} leaves {many(g['count'], 'item')} in the temp folder, like {clean(g['examples'][0])}")
+        if texts[g["file"], g["line"]]:
+            out.append(f"  code: {shorten(texts[g['file'], g['line']], 160)}")
+        if g["callers"]:
+            out.append("  called from " + ", ".join(f"{shown(c['file'], cwd)}:{c['line']}" for c in g["callers"][:8]))
+        out.append(f"  idea: {clean(g['fix'])}")
+    for p in report["survivors"]:
+        out.append(f"- {clean(p['name'])} is still running" + (f", started at {place(p['source'], cwd)}" if p["source"] else ""))
+        if stop_for(p["source"]):
+            out.append(f"  idea: {stop_for(p['source'])}")
+    unknown = [clean(i["name"]) for i in report["leftovers"] if not i["source"]]
+    if unknown:
+        out.append(f"- {many(len(unknown), 'item')} in the temp folder from an unknown line: {', '.join(unknown[:5])}")
+    if any(g["confidence"] != "exact" for g in report["groups"]):
+        out += ["", "A line marked (approximate) is a lead, not a fact. Check it first."]
+    return "\n".join([*out, "", f"To check: stray run --strict -- {again}", "It ends with exit code 0 when nothing is left behind.", ""])
+
+
+def copy(text):
+    try:
+        clip = os.path.join(os.environ["SystemRoot"], "System32", "clip.exe")
+        return subprocess.run([clip], input=text.replace("\n", "\r\n").encode("utf-16-le"), capture_output=True, timeout=10).returncode == 0
+    except (OSError, KeyError, subprocess.TimeoutExpired):
+        return False
 
 
 # ---- files ----
@@ -374,21 +466,21 @@ def place(source, cwd):
 
 def print_report(report, watching, note):
     colour = win.enable_colour(sys.stderr)
-    bold = (lambda t: f"\x1b[1m{t}\x1b[0m") if colour else str
-    dim = (lambda t: f"\x1b[2m{t}\x1b[0m") if colour else str
+    red, green, yellow, blue, dim = ((lambda t, code=code: f"\x1b[{code}m{t}\x1b[0m") if colour else str
+                                     for code in ("1;91", "1;92", "33", "1;94", "2"))
     cwd, leftovers, survivors = report["cwd"], report["leftovers"], report["survivors"]
     counts = report["processes"]
     if not leftovers and not survivors:
         extra = f", {many(len(report['caches']), 'known cache')}: {note}" if report["caches"] else f" ({note})" if note else ""
-        say(f"stray: nothing left behind{extra}" + ("" if watching else ". Background processes could not be checked."))
+        say(green("stray: nothing left behind") + extra + ("" if watching else ". Background processes could not be checked."))
         return
     parts = []
     if leftovers:
         lines = len(report["groups"])
-        parts.append(f"{len(leftovers)} left behind" + (f", from {many(lines, 'line')}" if lines else ""))
+        parts.append(f"{many(len(leftovers), 'thing')} left behind" + (f", from {many(lines, 'line')} of code" if lines else ""))
     if survivors:
-        parts.append(f"{len(survivors)} still running")
-    say(bold("stray: " + "; ".join(parts)))
+        parts.append(f"{many(len(survivors), 'program')} still running")
+    say(red("stray: " + "; ".join(parts)))
     by_line = {}
     for item in leftovers:
         if item["source"]:
@@ -399,23 +491,25 @@ def print_report(report, watching, note):
         kinds = {i["kind"] for i in items}
         what = {"dir": "folder", "file": "file", "link": "link"}[kinds.pop()] if len(kinds) == 1 else "item"
         examples = ", ".join(clean(n) for n in g["examples"]) + (", ..." if g["count"] > 3 else "")
-        say("  " + "   ".join(x for x in (bold(place(source, cwd)), many(g["count"], what),
+        say("  " + "   ".join(x for x in (blue(place(source, cwd)), many(g["count"], what),
                                           size_text(sum(i["bytes"] for i in items)), examples) if x))
         if source["text"]:
-            say("      " + dim(shorten(source["text"], 160)))
+            say("      " + shorten(source["text"], 160))
         if g["callers"]:
             more = len(g["callers"]) - 8
             say("      called from " + ", ".join(
                 f"{shown(c['file'], cwd)}:{c['line']}" + (f" ({c['count']} of {g['count']})" if c["count"] < g["count"] else "")
                 for c in g["callers"][:8]) + (f" and {many(more, 'more line')}" if more > 0 else ""))
-        say(f"      fix: {clean(g['fix'])}")
+        say(yellow(f"      fix: {clean(g['fix'])}"))
     unknown = [clean(i["name"]) for i in leftovers if not i["source"]]
     if unknown:
         say(f"  not traced: {len(unknown)} ({', '.join(unknown[:5])}{', ...' if len(unknown) > 5 else ''})")
     for p in survivors:
         ports = ", ".join(f"port {n}" for n in p["ports"])
-        start = f"started at {place(p['source'], cwd)}" if p["source"] else shorten(p["command_line"], 120)
+        start = "started at " + blue(place(p["source"], cwd)) if p["source"] else shorten(p["command_line"], 120)
         say("  still running: " + ", ".join(x for x in (f"{clean(p['name'])} pid {p['pid']}", ports, start) if x))
+        if stop_for(p["source"]):
+            say(yellow(f"      fix: {stop_for(p['source'])}"))
     if report["caches"]:
         say("  known caches, not counted: " + ", ".join(clean(c["name"]) for c in report["caches"]))
     if not watching:
@@ -450,3 +544,72 @@ def run_explain(options, parser):
     if options.json:
         write_json(options.json, result)
     return 0
+
+
+# ---- clean ----
+
+def run_clean(options, parser):
+    if options.days < 1:
+        parser.error("--days has to be 1 or more")
+    temp = os.path.realpath(os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser(r"~\AppData\Local\Temp"))
+    if not cleanup.is_temp(temp):
+        parser.error(f"{slashes(temp)} does not look like a temp folder, so nothing in it is deleted")
+    before = time.time() - options.days * 86400
+    if sys.stderr and sys.stderr.isatty():
+        say("Looking through your temp folder...")
+    old, skipped = cleanup.plan(long(temp), before)
+    kept = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"), "stray")
+    runs = cleanup.plan(long(os.path.realpath(kept)), before, cleanup.is_run_dir)[0] if os.path.isdir(kept) else []
+    days, everything = many(options.days, "day"), old + runs
+    size = sum(i["bytes"] for i in everything)
+    print(f"stray: {many(len(old), 'thing')} in {slashes(temp)} not touched for {days}" + (f", {size_text(size)}" if size_text(size) else ""))
+    groups = {}
+    for item in old:
+        groups.setdefault(explaining.cluster(item["name"]), []).append(item)
+    other = groups.pop(None, [])
+    other += [i for items in groups.values() if len(items) == 1 for i in items]
+    ranked = sorted(((p, items) for p, items in groups.items() if len(items) > 1), key=lambda g: (-sum(i["bytes"] for i in g[1]), -len(g[1]), g[0]))
+    rows = [(items, clean(prefix) + "*") for prefix, items in ranked[:10]]
+    other += [i for _, items in ranked[10:] for i in items]
+    if other:
+        other.sort(key=lambda i: (-i["bytes"], i["name"]))
+        rows.append((other, "other names, like " + ", ".join(shorten(i["name"], 30) for i in other[:3])))
+    if runs:
+        rows.append((runs, "kept by Stray from earlier runs"))
+    for items, name in rows:
+        print(f"  {len(items):>6}  {size_text(sum(i['bytes'] for i in items)) or '< 1 MB':>8}  {name}")
+    alone = [text for text in (f"{skipped['newer']} used in the last {days}" if skipped["newer"] else "",
+                               many(skipped["link"], "link") if skipped["link"] else "",
+                               f"{skipped['unreadable']} that could not be read" if skipped["unreadable"] else "") if text]
+    if alone:
+        print("  left alone: " + ", ".join(alone))
+    result = {"schema": 1, "temp_dir": temp, "days": options.days, "skipped": skipped, "deleted": False,
+              "old": [{"name": i["name"], "bytes": i["bytes"], "newest": int(i["newest"])} for i in everything]}
+    if everything and confirmed(options, len(everything)):
+        result["deleted"] = True
+        still, freed = Counter(), 0
+        for item, row in zip(everything, result["old"]):
+            row["kept"] = why = cleanup.remove(item, before)
+            still[why] += 1
+            freed += 0 if why else item["bytes"]
+        print(f"stray: deleted {many(still.pop(None, 0), 'thing')}" + (f", {size_text(freed)}" if size_text(freed) else "")
+              + "".join(f". {n} {why}, left alone" for why, n in still.items() if why != "gone"))
+    if options.json:
+        write_json(options.json, result)
+    return 0
+
+
+def confirmed(options, count):
+    if options.yes:
+        return True
+    if not (sys.stdin and sys.stdin.isatty()):
+        print("  Nothing was deleted. Add --yes to delete them.")
+        return False
+    try:
+        yes = input(f"Delete {'it' if count == 1 else f'all {count}'}? This cannot be undone. [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        yes = False
+    if not yes:
+        print("Nothing was deleted.")
+    return yes
